@@ -441,7 +441,10 @@ impl Session {
 
     fn resize_drag(&mut self, ev: &PointerEvent, start: Point, r: &ResizeStart, scale_tool: bool) -> Result<()> {
         let page = self.page()?;
-        let snap = self.ds().map(|d| d.view.snap_objects).unwrap_or(true) && !ev.cmd && !ev.ctrl;
+        // Cmd/Ctrl while resizing isn't "no snapping" as it is while moving: it keeps a frame's
+        // layers where they are (and crops an image fill), so the border still snaps to them and
+        // to everything else.
+        let snap = self.ds().map(|d| d.view.snap_objects).unwrap_or(true);
         let ids: Vec<NodeId> = r.nodes.iter().map(|n| n.0).collect();
         let targets = if snap {
             let doc = self.doc()?;

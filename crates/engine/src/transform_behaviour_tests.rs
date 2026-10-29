@@ -700,12 +700,20 @@ fn a_frames_border_snaps_to_the_layers_inside_it() {
     // edges of the layers in it, as it does to any other layer.
     let mut s = Session::new();
     let f = id(&ex(&mut s, "frame.create", json!({"x": 0, "y": 0, "width": 200, "height": 200})));
-    rect(&mut s, 150.0, 10.0, 20.0, 20.0, Some(f));
+    let chip = rect(&mut s, 150.0, 10.0, 20.0, 20.0, Some(f));
+    set(&mut s, &[chip], json!({"constraints": {"horizontal": "right", "vertical": "top"}}));
     rect(&mut s, 30.0, 100.0, 20.0, 20.0, Some(f));
     ex(&mut s, "select.set", json!({"ids": [f]}));
     // The right border dragged to 173 lands on the first layer's right edge (170).
     drag(&mut s, Point::new(200.0, 120.0), Point::new(173.0, 120.0), NONE);
     assert_eq!(size(&s, f), (170.0, 200.0));
+    ex(&mut s, "edit.undo", json!({}));
+    // Cmd/Ctrl keeps the frame's layers where they are (ignoring their constraints): the border
+    // still snaps, and the layer it snaps to stays put, so the two edges line up.
+    ex(&mut s, "select.set", json!({"ids": [f]}));
+    drag(&mut s, Point::new(200.0, 120.0), Point::new(173.0, 120.0), CMD);
+    assert_eq!(size(&s, f), (170.0, 200.0));
+    assert_eq!(bounds(&s, chip).origin(), Point::new(150.0, 10.0), "the layer stays where it was");
     ex(&mut s, "edit.undo", json!({}));
     // The left border dragged to 28 lands on the second layer's left edge (30).
     ex(&mut s, "select.set", json!({"ids": [f]}));
