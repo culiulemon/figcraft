@@ -39,21 +39,31 @@ impl Gpu {
     }
 }
 
-/// Give the renderer and the canvas the window's GPU (once; later calls do nothing). Returns
-/// whether the effects run on the GPU afterwards.
-pub fn install(device: Arc<Device>, queue: Arc<Queue>) -> bool {
-    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *INSTALLED.get_or_init(|| {
+/// Give the renderer and the canvas the window's GPU (once; later calls do nothing).
+///
+/// The canvas holds the device at once, but the effects' pipelines are built on their own thread:
+/// compiling shaders can take a long time (Direct3D 12's FXC took minutes over the box blur on
+/// some machines, a driver's first compile of a page's shaders can be slow too) and the window
+/// must draw its first frame without waiting for it. `wake` repaints the window when the effects
+/// are ready (an idle window draws no frames); until then effects stay on the CPU.
+pub fn install(device: Arc<Device>, queue: Arc<Queue>, wake: impl FnOnce() + Send + 'static) {
+    static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    INSTALLED.get_or_init(|| {
         // The canvas and the effects are set up apart: either can run without the other.
         canvas::install(device.clone(), queue.clone());
-        let Some(gpu) = Gpu::new(device, queue) else {
-            log::info!("effects stay on the CPU: the window's GPU can't run them");
-            return false;
-        };
-        figcraft_render::set_accelerator(Some(gpu));
-        log::info!("effects run on the GPU");
-        true
-    })
+        let built = std::thread::Builder::new().name("figcraft-gpu-effects".into()).spawn(move || {
+            let Some(gpu) = Gpu::new(device, queue) else {
+                log::info!("effects stay on the CPU: the window's GPU can't run them");
+                return;
+            };
+            figcraft_render::set_accelerator(Some(gpu));
+            log::info!("effects run on the GPU");
+            wake();
+        });
+        if let Err(e) = built {
+            log::warn!("effects stay on the CPU: can't start their thread ({e})");
+        }
+    });
 }
 
 impl Accelerator for Gpu {
@@ -110,7 +120,7 @@ mod tests {
         for (w, h, sigma) in [(320u32, 240u32, 3.0), (640, 480, 12.0)] {
             let mut cpu = scene(w, h);
             let mut on_gpu = cpu.clone();
-            figcraft_render::fx::blur(&mut cpu, sigma);
+            figcraft_render::fx::blur(&mut cpu, sigma, false);
             assert!(gpu.blur(&mut on_gpu, sigma), "{w}×{h}: the GPU drew it");
             let worst = cpu.data().iter().zip(on_gpu.data()).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
             assert!(worst <= 1, "{w}×{h} sigma {sigma}: a channel differs by {worst}");
@@ -151,7 +161,7 @@ mod tests {
             let mut p = scene(w, h);
             let t = std::time::Instant::now();
             for _ in 0..8 {
-                figcraft_render::fx::blur(&mut p, sigma);
+                figcraft_render::fx::blur(&mut p, sigma, false);
             }
             let cpu = t.elapsed().as_secs_f64() * 1000.0 / 8.0;
             let t = std::time::Instant::now();
@@ -307,7 +317,7 @@ mod tests {
         }
         let t = std::time::Instant::now();
         for _ in 0..8 {
-            figcraft_render::fx::blur(&mut p, 6.0);
+            figcraft_render::fx::blur(&mut p, 6.0, false);
         }
         println!("  blur 130 × 130 sigma 6: {:.2} ms", t.elapsed().as_secs_f64() * 1000.0 / 8.0);
         println!("one render of 600 × 600 (ms):");

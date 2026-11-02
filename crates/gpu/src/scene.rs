@@ -1358,7 +1358,8 @@ impl Builder<'_> {
     /// where an export's does.
     fn group_inner_shadow(&mut self, layer: &Layer, s: &figcraft_doc::Shadow, scale: f64) -> Result<Layer, Unsupported> {
         let Some(pixels) = self.layers.layer_pixels(layer) else { return Err(Unsupported::Effect) };
-        let Some(shadow) = figcraft_render::shadow::inner_shadow_of(&pixels, scale, s) else { return Ok(layer.clone()) };
+        // The canvas draws this layer: its GPU may cast the shadow.
+        let Some(shadow) = figcraft_render::shadow::inner_shadow_of(&pixels, scale, s, true) else { return Ok(layer.clone()) };
         let shadow = image_data(&Arc::new(shadow));
         let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Low, alpha: 1.0 };
         let mut scene = Scene::new();
@@ -1800,8 +1801,10 @@ impl Builder<'_> {
             // filtered and cached there — drawn as vello's image brush through the renderer's own
             // image transform.
             PaintKind::Gradient(_) | PaintKind::Image(_) | PaintKind::Pattern(_) => {
+                // The canvas is what this scene draws, so a large image comes as the smaller copy
+                // the screen shows, as the CPU canvas draws it.
                 let Some(Prepared::Pattern { pixmap, mode, quality: filter, opacity, transform }) =
-                    prepare_at(paint, size.0, size.1, scale, self.doc, 0.0)
+                    prepare_at(paint, size.0, size.1, scale, self.doc, 0.0, true)
                 else {
                     // A missing image, a pattern past its depth: the CPU paints nothing either.
                     return Ok(None);

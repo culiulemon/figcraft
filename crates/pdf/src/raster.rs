@@ -11,7 +11,7 @@
 //!   node on the page, and placed under its content.
 
 use figcraft_color::BlendMode;
-use figcraft_doc::{EffectKind, NodeId, NodeKind};
+use figcraft_doc::{EffectKind, NodeId};
 use figcraft_geom::{Affine, Rect};
 use figcraft_render::{Alone, Pixmap, View, backdrop, shadow};
 use krilla::geom::Size;
@@ -159,16 +159,18 @@ impl Exporter<'_> {
         for e in n.effects.iter().filter(|e| e.visible) {
             match &e.kind {
                 EffectKind::DropShadow(sh) => {
-                    if let Some(p) = shadow::drop_shadow(&caster, sh) {
+                    // An export draws on the CPU, whatever the window's canvas has.
+                    if let Some(p) = shadow::drop_shadow(&caster, sh, false) {
                         out.drop.push((Raster::new(&p, rect, self.ink()), sh.blend));
                     }
                 }
                 EffectKind::InnerShadow(sh) => {
-                    // A group is no outline: its layers' pixels, together, are what is shaded.
-                    let inner = match &shape {
-                        Some(o) => shadow::inner_shadow(o, w, h, xf, view.scale, sh),
-                        None if matches!(n.kind, NodeKind::Group) => shadow::inner_shadow_of(&layer, view.scale, sh),
-                        None => None,
+                    // A group is no outline, and image fills paint their own alpha: the layer's
+                    // pixels are what is shaded.
+                    let inner = if shadow::inner_from_pixels(doc, n) {
+                        shadow::inner_shadow_of(&layer, view.scale, sh, false)
+                    } else {
+                        shape.as_ref().and_then(|o| shadow::inner_shadow(o, w, h, xf, view.scale, sh, false))
                     };
                     if let Some(p) = inner {
                         out.inner.push(Raster::new(&p, rect, self.ink()));

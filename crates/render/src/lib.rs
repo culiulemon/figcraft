@@ -16,6 +16,7 @@ pub mod glass;
 pub mod grain;
 pub mod image_profile;
 pub mod images;
+mod layer_budget;
 mod layers;
 pub mod lod;
 pub mod paint;
@@ -24,10 +25,12 @@ pub mod retained;
 pub mod shadow;
 
 pub use dots::Dots;
-pub use draw::{layer_bounds, node_outline, paint_bounds, stroke_area, stroke_fill, stroke_rule, subtree_outline, ts_path};
+pub use draw::{
+    at_layer_depth, layer_bounds, layer_depth, node_outline, paint_bounds, stroke_area, stroke_fill, stroke_rule, subtree_outline, ts_path,
+};
 pub use export_depth::{ExportDepthError, MAX_EXPORT_DEPTH, check_export_depth};
 pub use fx::{Accelerator, GlassPaint, set_accelerator};
-pub use retained::{Retained, Work};
+pub use retained::{Begun, Retained, Steps, Work};
 pub use tiny_skia::{FillRule, Pixmap};
 
 use figcraft_color::{Color, ColorProfile};
@@ -80,8 +83,9 @@ pub struct Options {
     /// Draw only this layer of the page, where it is (Dev Mode's focus view).
     pub solo: Option<NodeId>,
     /// A preview (the canvas): when zoomed out, approximate what's too small on screen to see in
-    /// detail, see [`lod`]. Off for everything that must be exact (exports, thumbnails); no
-    /// effect in outline mode.
+    /// detail, see [`lod`]; at any zoom, draw a large image shown smaller than its pixels from a
+    /// smaller copy (see [`images::shown`]). Off for everything that must be exact (exports,
+    /// thumbnails); no effect in outline mode.
     pub lod: bool,
     /// A stable id for the document (the canvas passes the document's address), letting isolated
     /// layers that didn't change be kept between renders (see [`layers`]). `0` draws every render
@@ -91,9 +95,13 @@ pub struct Options {
     /// A dot grid over the background, under the layers (a board's canvas; drawn only where the
     /// background is).
     pub dots: Option<Dots>,
+    /// Whether the raster effects (blur, glass, shadows) may run on the window's GPU: only the
+    /// canvas asks for that, and only while its GPU preference is on. Exports and thumbnails stay
+    /// on the CPU whatever the window has, as they must be exact and independent.
+    pub accelerate: bool,
 }
 
-fn new_pixmap(w: u32, h: u32) -> Option<Pixmap> {
+pub(crate) fn new_pixmap(w: u32, h: u32) -> Option<Pixmap> {
     let w = w.clamp(1, 16_384);
     let h = h.clamp(1, 16_384);
     Pixmap::new(w, h)
@@ -116,7 +124,7 @@ pub(crate) fn backdrop_reach(radius: f64, scale: f64) -> f64 {
 static RENDERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The number of the render that just started.
-fn start_render() -> u64 {
+pub(crate) fn start_render() -> u64 {
     RENDERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
@@ -129,20 +137,15 @@ pub(crate) fn render_number() -> u64 {
 pub fn render_view(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Option<Pixmap> {
     start_render();
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        let threads = rayon::current_num_threads().clamp(1, 16) as u32;
-        let bands = match std::env::var("FIGCRAFT_BANDS").ok().and_then(|v| v.parse::<u32>().ok()) {
-            // Benchmarks pick a band count by hand.
-            Some(n) => n.clamp(1, 16),
-            // Layers whose effects read their backdrop (glass, background blur) hand the window's
-            // GPU one submission a band and wait for it: with those, a band more costs a round-trip
-            // and buys little (the layers below the band are drawn in parallel either way).
-            None if fx::accelerated() && backdrop_effects(doc, page) => threads.min(2),
-            None => threads.min(view.height / 96).max(1),
-        };
+    if let Some(pool) = band_pool() {
+        let threads = pool.current_num_threads().clamp(1, 16) as u32;
+        // Layers whose effects read their backdrop (glass, background blur) hand the window's GPU
+        // one submission a band and wait for it: with those, a band more costs a round-trip and buys
+        // little (the layers below the band are drawn in parallel either way).
+        let bands = if opts.accelerate && backdrop_effects(doc, page) { threads.min(2) } else { threads.min(view.height / 96).max(1) };
         if bands > 1
             && view.width.saturating_mul(view.height) > 300_000
-            && let Some(p) = render_bands(doc, page, view, opts, bands)
+            && let Some(p) = pool.install(|| render_bands(doc, page, view, opts, bands))
         {
             return Some(p);
         }
@@ -155,6 +158,21 @@ fn backdrop_effects(doc: &Document, page: NodeId) -> bool {
     doc.subtree(page).iter().skip(1).any(|id| doc.node(*id).is_some_and(backdrop::has_effects))
 }
 
+/// The stack a thread that renders needs (#1082). A level of the layer tree takes about 6.5 KB of
+/// stack in a render (6.8 KB in a debug build), so the deepest render [`MAX_EXPORT_DEPTH`] allows,
+/// pattern sources included, needs about 1.7 MB: more than the 2 MiB threads get by default once
+/// the rest of the stack is counted, and over 4x margin here. The desktop app's main thread has the
+/// same 8 MiB.
+pub const RENDER_STACK: usize = 8 << 20;
+
+/// The pool bands render on, with [`RENDER_STACK`] (rayon's own threads have 2 MiB); `None` when
+/// it can't be made (bands then render on the calling thread, in one piece).
+#[cfg(not(target_arch = "wasm32"))]
+fn band_pool() -> Option<&'static rayon::ThreadPool> {
+    static POOL: std::sync::OnceLock<Option<rayon::ThreadPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| rayon::ThreadPoolBuilder::new().thread_name(|i| format!("figcraft-band-{i}")).stack_size(RENDER_STACK).build().ok()).as_ref()
+}
+
 /// Render `view` as `bands` horizontal bands in parallel. Bands overlap by what background blurs
 /// read and each keeps only its own rows, so a backdrop never ends at a band's edge. `None` when a
 /// blur reaches past a whole band (every band would render most of the view: render it in one
@@ -163,40 +181,59 @@ fn backdrop_effects(doc: &Document, page: NodeId) -> bool {
 fn render_bands(doc: &Document, page: NodeId, view: &View, opts: &Options, bands: u32) -> Option<Pixmap> {
     use rayon::prelude::*;
     let band_h = view.height.div_ceil(bands.max(1));
-    let overlap = backdrop_reach(max_backdrop_blur(doc), view.scale).ceil();
-    if !overlap.is_finite() || overlap > f64::from(band_h) {
-        return None;
-    }
-    let overlap = overlap as u32;
-    let s = view.scale.max(1e-9);
+    let overlap = band_overlap(doc, view, band_h)?;
     let parts: Vec<(u32, Option<Pixmap>)> = (0..bands)
         .into_par_iter()
         .map(|i| {
             let y0 = i * band_h;
-            let h = band_h.min(view.height.saturating_sub(y0)).max(1);
-            let top = y0.saturating_sub(overlap);
-            let bottom = (y0 + h + overlap).min(view.height).max(y0 + h);
-            let v = View { origin: (view.origin.0, view.origin.1 + f64::from(top) / s), scale: view.scale, width: view.width, height: bottom - top };
-            let part = render_one(doc, page, &v, opts);
-            let own = tiny_skia::IntRect::from_xywh(0, (y0 - top) as i32, view.width.clamp(1, 16_384), h);
-            (y0, if overlap == 0 { part } else { part.zip(own).and_then(|(p, r)| p.clone_rect(r)) })
+            (y0, render_band(doc, page, view, opts, y0, band_h, overlap))
         })
         .collect();
     let mut out = new_pixmap(view.width, view.height)?;
-    let row = out.width() as usize * 4;
     for (y0, part) in parts {
-        let Some(part) = part else { continue };
-        // Bands are as wide as the view: their rows go straight into place.
-        let start = y0 as usize * row;
-        let dst = out.data_mut();
-        let n = part.data().len().min(dst.len().saturating_sub(start));
-        if part.width() == view.width.clamp(1, 16_384)
-            && let (Some(d), Some(s)) = (dst.get_mut(start..start + n), part.data().get(..n))
-        {
-            d.copy_from_slice(s);
+        if let Some(part) = part {
+            put_band(&mut out, y0, &part);
         }
     }
     Some(out)
+}
+
+/// How many rows bands of `band_h` rows of `view` overlap (what background blurs read); `None`
+/// when that is more than a band.
+pub(crate) fn band_overlap(doc: &Document, view: &View, band_h: u32) -> Option<u32> {
+    let overlap = backdrop_reach(max_backdrop_blur(doc), view.scale).ceil();
+    (overlap.is_finite() && overlap <= f64::from(band_h)).then_some(overlap as u32)
+}
+
+/// The rows `y0 .. y0 + band_h` of `view` (fewer at the bottom), rendered with `overlap` rows
+/// more each way and cut back to their own.
+pub(crate) fn render_band(doc: &Document, page: NodeId, view: &View, opts: &Options, y0: u32, band_h: u32, overlap: u32) -> Option<Pixmap> {
+    let s = view.scale.max(1e-9);
+    let h = band_h.min(view.height.saturating_sub(y0)).max(1);
+    let top = y0.saturating_sub(overlap);
+    let bottom = (y0 + h + overlap).min(view.height).max(y0 + h);
+    let v = View { origin: (view.origin.0, view.origin.1 + f64::from(top) / s), scale: view.scale, width: view.width, height: bottom - top };
+    let part = render_one(doc, page, &v, opts);
+    if overlap == 0 {
+        return part;
+    }
+    let own = tiny_skia::IntRect::from_xywh(0, (y0 - top) as i32, view.width.clamp(1, 16_384), h);
+    part.zip(own).and_then(|(p, r)| p.clone_rect(r))
+}
+
+/// Copy a band's rows into `out` at row `y0` (bands are as wide as the view: their rows go
+/// straight into place).
+pub(crate) fn put_band(out: &mut Pixmap, y0: u32, part: &Pixmap) {
+    let row = out.width() as usize * 4;
+    let start = y0 as usize * row;
+    let width = out.width();
+    let dst = out.data_mut();
+    let n = part.data().len().min(dst.len().saturating_sub(start));
+    if part.width() == width
+        && let (Some(d), Some(s)) = (dst.get_mut(start..start + n), part.data().get(..n))
+    {
+        d.copy_from_slice(s);
+    }
 }
 
 /// Render a page region on the calling thread.
@@ -228,6 +265,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         outlined: &opts.outlined,
         skip: &opts.skip,
         lod,
+        preview: opts.lod,
         magnified_image_pixels: opts.magnified_image_pixels,
         under: None,
         time: 0.0,
@@ -235,6 +273,7 @@ fn render_one(doc: &Document, page: NodeId, view: &View, opts: &Options) -> Opti
         page_at: (view.origin.0 * view.scale, view.origin.1 * view.scale),
         cache: (opts.doc_id != 0).then_some(opts.doc_id),
         images: if opts.doc_id != 0 { layers::images_id(doc) } else { 0 },
+        accelerate: opts.accelerate,
     };
     let xf = view.transform();
     let Some(p) = doc.node(page) else { return Some(pix) };
@@ -265,6 +304,7 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         outlined: &[],
         skip: &[],
         lod: false,
+        preview: false,
         magnified_image_pixels: false,
         under: None,
         time,
@@ -272,9 +312,12 @@ fn nodes_into(doc: &Document, ids: &[NodeId], view: &View, pix: &mut Pixmap, tim
         page_at: (view.origin.0 * view.scale, view.origin.1 * view.scale),
         cache: None,
         images: 0,
+        accelerate: false,
     };
+    // 0, but inside an exporter's [`at_layer_depth`] its depth: one cap for both (#1082).
+    let depth = draw::layer_depth();
     for id in ids {
-        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), 0);
+        draw::draw_node(&ctx, pix, *id, view.transform() * parent_transform(doc, *id), depth);
     }
 }
 
@@ -493,6 +536,8 @@ mod backdrop_tests;
 #[cfg(test)]
 mod band_tests;
 #[cfg(test)]
+mod boolean_budget_tests;
+#[cfg(test)]
 mod boolean_cache_tests;
 #[cfg(test)]
 mod bounds_memo_tests;
@@ -517,7 +562,13 @@ mod image_budget_tests;
 #[cfg(test)]
 mod image_profile_tests;
 #[cfg(test)]
+mod image_shadow_tests;
+#[cfg(test)]
+mod join_tests;
+#[cfg(test)]
 mod jpeg_sampling_tests;
+#[cfg(test)]
+mod large_image_tests;
 #[cfg(test)]
 mod layers_tests;
 #[cfg(test)]
@@ -525,9 +576,13 @@ mod lod_tests;
 #[cfg(test)]
 mod magnified_image_tests;
 #[cfg(test)]
+mod mask_bounds_tests;
+#[cfg(test)]
 mod paint_behaviour_tests;
 #[cfg(test)]
 mod progressive_tests;
+#[cfg(test)]
+mod render_depth_tests;
 #[cfg(test)]
 mod retained_edit_tests;
 #[cfg(test)]

@@ -15,6 +15,7 @@ impl Session {
             active: 0,
             clipboard: Clipboard::default(),
             prefs: Prefs::default(),
+            prefs_unsaved: false,
             tool: tools::ToolState::default(),
             ui_requests: Vec::new(),
             ui_dark: None,
@@ -30,6 +31,8 @@ impl Session {
             background: background::Background::default(),
             events: Arc::new(events::EventLog::default()),
             pending_events: Vec::new(),
+            agent: None,
+            agent_presence: None,
         }
     }
 

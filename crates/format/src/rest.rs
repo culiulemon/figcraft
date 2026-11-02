@@ -7,7 +7,7 @@
 //! corners, constraints, auto layout, layout grids, export settings, text with styled runs,
 //! vectors from `fillGeometry` / `strokeGeometry`, components, component sets, instances and
 //! component properties (slots included) are imported. Image fills keep their `imageRef` as the
-//! image key and show a grey placeholder unless an [`ImageResolver`] supplies the bytes (nothing is fetched).
+//! image key and show a missing-image placeholder unless an [`ImageResolver`] supplies the bytes (nothing is fetched).
 //! Prototyping comes along: interactions (triggers, actions, transitions, easing), flows,
 //! scrolling and the prototype device. Variables come from the local variables response
 //! (`GET /v1/files/:key/variables/local`), embedded next to the file JSON or passed separately
@@ -397,6 +397,22 @@ impl Default for Space {
     }
 }
 
+/// A layer [`Ctx::build`] has yet to import, with where it goes.
+struct Layer<'a> {
+    j: &'a Value,
+    parent: NodeId,
+    space: Space,
+    parent_mode: Option<LayoutMode>,
+    depth: usize,
+    root_abs: bool,
+}
+
+/// [`Ctx::build`]'s work list: layers to import, and groups to fit once their children are in.
+enum Build<'a> {
+    Layer(Layer<'a>),
+    Fit(NodeId),
+}
+
 pub(crate) struct Ctx<'a> {
     doc: Document,
     images: ImageResolver<'a>,
@@ -514,8 +530,26 @@ impl<'a> Ctx<'a> {
     }
 
     /// Import layer `j` (and its subtree) under `parent`. `root_abs`: place it by its absolute
-    /// bounds (roots of a nodes response, whose parent isn't in the file).
+    /// bounds (roots of a nodes response, whose parent isn't in the file). Depth first in the
+    /// file's order, on a work list rather than the call stack (#1101): a level took about 4 KB of
+    /// stack, so the deepest files filled the browser's 1 MB.
     fn build(&mut self, j: &'a Value, parent: NodeId, space: Space, parent_mode: Option<LayoutMode>, depth: usize, root_abs: bool) {
+        let mut work = vec![Build::Layer(Layer { j, parent, space, parent_mode, depth, root_abs })];
+        while let Some(step) = work.pop() {
+            match step {
+                Build::Layer(layer) => self.build_layer(layer, &mut work),
+                // A group or boolean fits its children once all of them are in.
+                Build::Fit(id) => {
+                    let _ = self.doc.fit_to_children(id);
+                }
+            }
+        }
+    }
+
+    /// One layer of [`Self::build`]: its node, then its children pushed on `work` (and, when its
+    /// bounds follow them, the fit after them).
+    fn build_layer(&mut self, layer: Layer<'a>, work: &mut Vec<Build<'a>>) {
+        let Layer { j, parent, space, parent_mode, depth, root_abs } = layer;
         if depth > MAX_DEPTH {
             self.warn(format!("layers nested deeper than {MAX_DEPTH} levels were skipped"));
             return;
@@ -570,12 +604,13 @@ impl<'a> Ctx<'a> {
             return;
         }
         let inner = Space { world, frame: if follows { space.frame } else { world } };
-        for c in kids {
-            self.build(c, id, inner, mode, depth + 1, false);
-        }
         if follows {
-            let _ = self.doc.fit_to_children(id);
+            work.push(Build::Fit(id));
         }
+        // Reversed, so the first child comes off the list first.
+        work.extend(
+            kids.iter().rev().map(|c| Build::Layer(Layer { j: c, parent: id, space: inner, parent_mode: mode, depth: depth + 1, root_abs: false })),
+        );
     }
 
     fn kind(&mut self, ty: &str, j: &'a Value) -> Option<NodeKind> {
@@ -613,7 +648,7 @@ impl<'a> Ctx<'a> {
                 },
             },
             "TEXT" => NodeKind::Text(text::text_data(self, j)),
-            "COMPONENT" => NodeKind::Component { description: description(&self.component_meta, j), props: BTreeMap::new() },
+            "COMPONENT" => NodeKind::Component { description: description(&self.component_meta, j), props: BTreeMap::new(), prop_order: Vec::new() },
             "COMPONENT_SET" => NodeKind::ComponentSet { description: description(&self.set_meta, j) },
             "SLICE" => NodeKind::Slice,
             _ => return None,
@@ -738,9 +773,30 @@ impl<'a> Ctx<'a> {
     /// (exact look, editable as a shape): returns whether it does, and the caller moves the paints
     /// with [`outline_stroke`] once the styles and variables of the stroke are read.
     fn vector(&mut self, n: &mut Node, j: &Value) -> bool {
-        let net = match j.get("vectorNetworkRef") {
-            Some(r) => Some(r.as_u64().and_then(|i| self.networks.get(usize::try_from(i).ok()?).cloned().flatten())),
-            None => j.get("vectorNetwork").map(network),
+        let net = match j.get("vectorNetwork") {
+            Some(net) => Some(network(net).map(|mut network| {
+                // Private `.fig` mapper handoff only. Public REST `vectorNetwork` remains
+                // native network JSON; it never consumes the private mapper paint fields.
+                if self.fig_sources.is_some()
+                    && let Some(regions) = net.get("regions").and_then(Value::as_array)
+                {
+                    for (region, source) in network.regions.iter_mut().zip(regions) {
+                        let Some(fills) = source.get("_figRegionFills") else { continue };
+                        let Some(list) = fills.as_array() else {
+                            self.warn("invalid vector region paints were skipped");
+                            continue;
+                        };
+                        let before = list.len();
+                        let wrapper = serde_json::json!({"fills": fills});
+                        region.fills = props::paints(self, &wrapper, "fills");
+                        if region.fills.as_ref().is_some_and(|parsed| parsed.len() < before) {
+                            self.warn("invalid vector region paints were skipped");
+                        }
+                    }
+                }
+                network
+            })),
+            None => j.get("vectorNetworkRef").map(|r| r.as_u64().and_then(|i| self.networks.get(usize::try_from(i).ok()?).cloned().flatten())),
         };
         if let Some(net) = net {
             match net {
@@ -947,7 +1003,7 @@ impl<'a> Ctx<'a> {
     }
 
     /// The document image key for an `imageRef`: its bytes when the resolver has them, else a
-    /// grey placeholder stored under the `imageRef` itself when that name can legitimately be an
+    /// missing-image placeholder stored under the `imageRef` itself when that name can legitimately be an
     /// archive member (`is_valid_key`) and claims no content hash (`claims_content_hash`: the
     /// placeholder's bytes don't hash to it); any other name shares the `rest-image-missing`
     /// placeholder.
@@ -960,6 +1016,11 @@ impl<'a> Ctx<'a> {
             Some((hash, _, _)) => hash,
             None => {
                 self.missing_images += 1;
+                // A design file's (or a paste's) image fill names its image by hash: one note per
+                // fill, counted, read the same in every language.
+                if self.fig_sources.is_some() {
+                    self.warn("image fills whose image isn't in the file show a missing-image placeholder and keep its name");
+                }
                 // An `imageRef` arrives from an untrusted file, and keys become archive member
                 // names on save: a name that can't legitimately be one must not reach the map,
                 // nor one claiming a content hash the placeholder's bytes don't have.
@@ -968,9 +1029,11 @@ impl<'a> Ctx<'a> {
                 let key = if named { candidate } else { MISSING_IMAGE };
                 let key = key.to_string();
                 if !self.doc.images.contains_key(&key)
-                    && let Some(png) = placeholder_png()
+                    && let Some(png) = missing_image_placeholder()
                 {
-                    self.doc.images.insert(key.clone(), ImageData { bytes: Arc::new(png), width: PLACEHOLDER_SIDE, height: PLACEHOLDER_SIDE });
+                    self.doc
+                        .images
+                        .insert(key.clone(), ImageData { bytes: Arc::new(png.to_vec()), width: PLACEHOLDER_SIDE, height: PLACEHOLDER_SIDE });
                 }
                 key
             }
@@ -990,6 +1053,8 @@ impl<'a> Ctx<'a> {
 
     /// Cross-references that need every layer imported first.
     fn finish(&mut self) {
+        // A `.fig` import (its sources are taken below) noted each missing image already.
+        let fig = self.fig_sources.is_some();
         self.resolve_swap_defaults();
         // Variants share their set's property definitions.
         for (set, defs) in std::mem::take(&mut self.set_defs) {
@@ -1023,11 +1088,11 @@ impl<'a> Ctx<'a> {
                 flows.push(Flow { name, start: id, description: String::new() });
             }
         }
-        if self.missing_images > 0 {
+        if self.missing_images > 0 && !fig {
             let n = self.missing_images;
             let (s, verb) = if n == 1 { ("", "shows") } else { ("s", "show") };
             self.warn(format!(
-                "{n} image{s} without image data {verb} a grey placeholder, named by its imageRef when that can legitimately name a file and by the shared name otherwise (put the downloaded images, named by imageRef, in an `images` folder next to the JSON)"
+                "{n} image{s} without image data {verb} a missing-image placeholder, named by its imageRef when that can legitimately name a file and by the shared name otherwise (put the downloaded images, named by imageRef, in an `images` folder next to the JSON)"
             ));
         }
         let unused = self.style_meta.keys().filter(|k| !self.doc.styles.iter().any(|s| s.id == **k)).count();
@@ -1391,6 +1456,11 @@ pub(crate) fn network(v: &Value) -> Option<VectorNetwork> {
     if !fits {
         return None;
     }
+    // Region paints come only from the validated `.fig` mapper handoff, never from public JSON.
+    for r in &mut net.regions {
+        r.fills = None;
+        r.paint_space = None;
+    }
     for p in &mut net.vertices {
         p.radius = p.radius.clamp(0.0, MAX_SIZE);
     }
@@ -1404,12 +1474,33 @@ fn sane(p: &BezPath) -> bool {
 }
 
 /// Side of the placeholder image (large enough that scaling it up stays flat).
-const PLACEHOLDER_SIDE: u32 = 64;
+const PLACEHOLDER_SIDE: u32 = 256;
 
-/// A light-grey PNG standing in for image fills whose bytes aren't available.
-fn placeholder_png() -> Option<Vec<u8>> {
-    let img = image::RgbaImage::from_pixel(PLACEHOLDER_SIDE, PLACEHOLDER_SIDE, image::Rgba([0xD9, 0xD9, 0xD9, 0xFF]));
-    let mut out = Vec::new();
-    img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
-    Some(out)
+/// The PNG standing in for image fills whose bytes aren't available (#1646): light grey crossed
+/// by darker diagonal stripes, so it reads as an image that is missing, not as a grey the design
+/// chose. Made once; [`is_missing_image`] recognises it.
+pub fn missing_image_placeholder() -> Option<&'static [u8]> {
+    static PNG: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    PNG.get_or_init(|| {
+        // Stripes 6 px wide every 18 px across the diagonal, their edges anti-aliased, so they
+        // stay clean when a fill scales the picture up.
+        let (period, width) = (18.0f32, 6.0f32);
+        let (ground, stripe) = ([0xE6u8, 0xE6, 0xE6], [0xB4u8, 0xB4, 0xB4]);
+        let img = image::RgbaImage::from_fn(PLACEHOLDER_SIDE, PLACEHOLDER_SIDE, |x, y| {
+            let t = ((x + y) as f32 + 1.0) / std::f32::consts::SQRT_2 % period;
+            let inside = if t < width { t.min(width - t) + 0.5 } else { 0.5 - (t - width).min(period - t) };
+            let k = inside.clamp(0.0, 1.0);
+            let mix = |i: usize| (f32::from(ground[i]) + (f32::from(stripe[i]) - f32::from(ground[i])) * k).round() as u8;
+            image::Rgba([mix(0), mix(1), mix(2), 0xFF])
+        });
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png).ok()?;
+        Some(out)
+    })
+    .as_deref()
+}
+
+/// `data` is the placeholder an import stored for an image it didn't have.
+pub fn is_missing_image(data: &ImageData) -> bool {
+    missing_image_placeholder().is_some_and(|png| data.bytes.as_slice() == png)
 }
