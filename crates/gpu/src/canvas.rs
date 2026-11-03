@@ -1406,6 +1406,15 @@ pub(crate) fn segmented_frame(
                 }
             }
             crate::scene::Step::Backdrop(id) => {
+                // The CPU reads a backdrop node's page after its drop shadows are on it (#255,
+                // #317): they are laid into the accumulation first, so its blur holds them.
+                let shadows = match crate::scene::backdrop_shadows(doc, page, view, *id) {
+                    Ok(shadows) => shadows,
+                    Err(_) => return None,
+                };
+                if let Some(shadows) = shadows {
+                    lay_over(device, queue, canvas, &acc_view, &shadows)?;
+                }
                 // Every step before it is on the page already: the effect reads the accumulation.
                 let image = {
                     let mut layers = GpuLayers { canvas, device, queue };

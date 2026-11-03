@@ -71,7 +71,9 @@ and the app builds and runs unchanged (the CPU canvas is still the default in th
   lines, vectors and booleans (via `node_outline`), text in one style (glyph outlines), solid and
   linear/radial/angular gradients, node opacity, node blend modes, clipping frames, hidden layers.
 - Not covered (the page falls back to the CPU): effects that are not a layer blur, a drop shadow or
-  a backdrop effect (inner shadows, grain, a node with several effects), a shadow cast by anything
+  a backdrop effect (inner shadows are drawn inside the content), a backdrop effect beside a layer
+  blur, grain or texture (they apply to the backdrop and the content together), a progressive
+  background blur, a shadow cast by anything
   that isn't one rounded rectangle (a group, an ellipse, a non-uniform radius), image and pattern
   fills, diamond and skewed linear gradients, per-paint blend modes,
   `PlusDarker`, masks, text with a stroke, arrow/circle caps, text with styled runs or colour
@@ -134,8 +136,16 @@ the CPU render within the parity tolerance; toggling the setting changes nothing
   and clipped away where the card covers, as the CPU's cover mask hides it — except when the shadow
   spreads, which the CPU casts from the paints' outline, opaque, so the shadow is full strength.
   Still on the CPU: a non-uniform radius, an ellipse, a group or text with a shadow, a translucent
-  fill beside a stroke or fading across the shape, and a shadow alongside another effect (the CPU's
-  order matters).
+  fill beside a stroke or fading across the shape, and a layer blur, grain or texture beside another
+  effect (the CPU's order matters).
+- Landed: **a drop shadow under a background blur or glass**: the CPU puts the shadows on the page,
+  then reads the backdrop (so its blur holds them) and draws the content over it (#255, #317); the
+  canvas lays them into the page before the backdrop step reads it (a nested backdrop effect draws
+  them before its own render and under the blur). The shapes and shadows above (one rounded rect,
+  one fill alpha, …) are covered; parity
+  `the_segmented_page_matches_the_cpu_with_a_shadow_under_a_background_blur` and
+  `the_gpu_draws_a_shadow_under_a_background_blur_in_one_scene`: mean 0.13/255, worst 49, 0.07% of
+  pixels off by more than 8.
 - Landed: **inside, outside and per-side strokes, dashes, width profiles and brush strokes**, as
   the renderer's own band (`figcraft_render::stroke_fill`) filled — vello's native stroke draws the
   centred, plain case. Text with a stroke still falls back.
@@ -1006,5 +1016,14 @@ stays on the fallback list.
   compiles the same shaders in 1.7 s and 0.4 s and brought the first frame to 3.8 s. Tests:
   `the_bundled_dxc_is_the_compiler_unless_the_environment_says_otherwise`,
   `every_attempt_sets_the_shader_compiler_and_leaves_the_indirect_validation_out`.
+- 2026-11-03: **a drop shadow beside a background blur or glass stays on the GPU.** The CPU's
+  order has the shadow on the page before the backdrop is read (#255, #317), so its blur holds the
+  shadow and the content covers it; the canvas now lays the shadow into the page before the
+  backdrop step reads it (a nested backdrop effect draws it under its own render), and
+  `backdrop_of` accepts such a node as a backdrop step. A layer blur, grain or texture beside a
+  backdrop effect still falls back (they apply to the backdrop and content together). Parity:
+  mean 0.13/255, worst 49, 0.07% of pixels off by more than 8
+  (`the_segmented_page_matches_the_cpu_with_a_shadow_under_a_background_blur`,
+  `the_gpu_draws_a_shadow_under_a_background_blur_in_one_scene`).
 
 

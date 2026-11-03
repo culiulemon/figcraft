@@ -158,16 +158,29 @@ pub enum Backdrop {
 }
 
 fn backdrop_of(n: &Node) -> Option<Backdrop> {
-    let mut visible = n.effects.iter().filter(|e| e.visible);
-    let e = visible.next()?;
-    if visible.next().is_some() {
-        return None;
+    let mut backdrop = None;
+    for e in n.effects.iter().filter(|e| e.visible) {
+        match &e.kind {
+            figcraft_doc::EffectKind::BackgroundBlur(b) if !b.is_progressive() && b.max_radius() > 0.0 => {
+                if backdrop.is_some() {
+                    return None;
+                }
+                backdrop = Some(Backdrop::Blur(b.sanitized().radius));
+            }
+            figcraft_doc::EffectKind::Glass(g) => {
+                if backdrop.is_some() {
+                    return None;
+                }
+                backdrop = Some(Backdrop::Glass(g.clone()));
+            }
+            // Shadows go on the page under the backdrop and inside the node's content (the CPU's
+            // order); a layer blur, grain or texture would apply to the backdrop and the content
+            // together, which stays on the CPU.
+            figcraft_doc::EffectKind::DropShadow(_) | figcraft_doc::EffectKind::InnerShadow(_) => {}
+            _ => return None,
+        }
     }
-    match &e.kind {
-        figcraft_doc::EffectKind::BackgroundBlur(b) if !b.is_progressive() && b.max_radius() > 0.0 => Some(Backdrop::Blur(b.sanitized().radius)),
-        figcraft_doc::EffectKind::Glass(g) => Some(Backdrop::Glass(g.clone())),
-        _ => None,
-    }
+    backdrop
 }
 
 /// One step of a page drawn in segments: ordinary layers, or a node that reads the page under it.
@@ -402,11 +415,39 @@ pub fn draw_backdrop_into(
             ((x0, y0), false)
         }
     };
-    b.draw_backdrop_image(n, 0, image, place)?;
+    b.draw_backdrop_image(n, 0, image, place, true)?;
     if let Some(s) = b.scene.take() {
         out.append(&s, None);
     }
     Ok(())
+}
+
+/// The drop shadows of a node with a backdrop effect, as the page holds them before the backdrop is
+/// read (the CPU's order, see #255 and #317): `None` when it casts none. `Err` when a shadow needs
+/// the node's own pixels, which this path leaves to the CPU.
+pub fn backdrop_shadows(doc: &Document, page: NodeId, view: &View, id: NodeId) -> Result<Option<Scene>, Unsupported> {
+    let Some(n) = doc.node(id) else { return Ok(None) };
+    if !n.visible || n.opacity <= 0.0 {
+        return Ok(None);
+    }
+    if !n.effects.iter().any(|e| e.visible && matches!(e.kind, figcraft_doc::EffectKind::DropShadow(_))) {
+        return Ok(None);
+    }
+    let Some(shape) = shadow_shape(doc, n) else { return Err(Unsupported::Effect) };
+    let mut b = Builder {
+        doc,
+        scene: Some(Scene::new()),
+        layers: &mut NoLayers,
+        view: view.clone(),
+        page,
+        hidden: Vec::new(),
+        no_strokes: Vec::new(),
+        as_content: Vec::new(),
+        blend_as_normal: Vec::new(),
+    };
+    let parent = n.parent.map(|p| doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
+    b.draw_shadows(n, &shape, view.transform() * parent * n.transform);
+    Ok(b.scene)
 }
 
 /// A layer the GPU (or, while only checking a page, a stand-in) holds: its pixels for the scene to
@@ -655,7 +696,8 @@ enum Effects {
     /// A layer of its own: a layer blur, grain, texture or drop shadows (any mix, with inner
     /// shadows too), in the CPU's order.
     Layer,
-    /// Anything else (a shadow beside a backdrop effect).
+    /// Anything else: a layer blur, grain or texture beside a backdrop effect (they apply to the
+    /// backdrop and the content together), or a progressive background blur.
     Other,
 }
 
@@ -775,7 +817,7 @@ fn shadow_shape(doc: &Document, n: &Node) -> Option<ShadowShape> {
     }
     let mut shadows = Vec::new();
     for e in n.effects.iter().filter(|e| e.visible) {
-        let figcraft_doc::EffectKind::DropShadow(s) = &e.kind else { return None };
+        let figcraft_doc::EffectKind::DropShadow(s) = &e.kind else { continue };
         if !(s.offset.0.is_finite() && s.offset.1.is_finite() && s.radius.is_finite() && s.spread.is_finite()) {
             return None;
         }
@@ -1077,6 +1119,12 @@ impl Builder<'_> {
                 below.node(*c, view.transform(), 0)?;
             }
         }
+        // The node's own drop shadows are on the page before its backdrop is read (#255, #317).
+        if let Some(shadows) = backdrop_shadows(self.doc, page, &view, id)?
+            && let Some(s) = &mut below.scene
+        {
+            s.append(&shadows, None);
+        }
         below.scene.take().ok_or(Unsupported::Structure)
     }
 
@@ -1091,7 +1139,7 @@ impl Builder<'_> {
         let back = self.backdrop_of(n.id)?;
         let sigma = radius / 2.0 * view.scale;
         let Some(image) = self.layers.backdrop(&back, view.width, view.height, sigma) else { return Err(Unsupported::Effect) };
-        self.draw_backdrop_image(n, depth, &image, ((0.0, 0.0), true))
+        self.draw_backdrop_image(n, depth, &image, ((0.0, 0.0), true), false)
     }
 
     /// A node with one glass effect: its layer's pixels come from the page under it, refracted by
@@ -1112,7 +1160,7 @@ impl Builder<'_> {
         let Some(image) = self.layers.glass(&back, (view.width, view.height), &pane, (x0 as i32, y0 as i32)) else {
             return Err(Unsupported::Effect);
         };
-        self.draw_backdrop_image(n, depth, &image, ((x0, y0), false))
+        self.draw_backdrop_image(n, depth, &image, ((x0, y0), false), false)
     }
 
     /// The device rectangle of `n`'s effect layer, in whole pixels (`None` past the layer cap).
@@ -1129,13 +1177,25 @@ impl Builder<'_> {
     /// `n`'s backdrop effect pixels: its layer texture with its top-left at `at`, clipped to the
     /// node's shape when `clip` (a blurred layer is a rectangle; a pane carries its own coverage);
     /// then the node's content over them.
-    fn draw_backdrop_image(&mut self, n: &Node, depth: usize, image: &Layer, ((x, y), clip): ((f64, f64), bool)) -> Result<(), Unsupported> {
+    fn draw_backdrop_image(
+        &mut self,
+        n: &Node,
+        depth: usize,
+        image: &Layer,
+        ((x, y), clip): ((f64, f64), bool),
+        shadows_in_page: bool,
+    ) -> Result<(), Unsupported> {
         let view = self.view.clone();
         let parent = n.parent.map(|p| self.doc.world_transform(p)).unwrap_or(Affine::IDENTITY);
         let xf = view.transform() * parent * n.transform;
         let isolated = n.opacity < 1.0 || !matches!(n.blend, BlendMode::PassThrough | BlendMode::Normal);
         if isolated {
             self.push_layer(n);
+        }
+        // The node's shadows lie on the page under its backdrop; a caller that has not laid them
+        // there yet (a nested backdrop effect, whose backdrop render holds them) draws them here.
+        if !shadows_in_page && let Some(shape) = shadow_shape(self.doc, n) {
+            self.draw_shadows(n, &shape, xf);
         }
         let sampler = ImageSampler { x_extend: Extend::Pad, y_extend: Extend::Pad, quality: ImageQuality::Low, alpha: 1.0 };
         let image = &image.image;

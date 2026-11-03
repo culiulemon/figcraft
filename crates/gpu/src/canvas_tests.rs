@@ -245,7 +245,7 @@ fn unsupported_pages_are_refused() {
     d.get_mut(id).unwrap().effects = vec![Effect::background_blur()];
     assert_eq!(scene::supported(&d, p), Ok(()));
     d.get_mut(id).unwrap().effects = vec![Effect::background_blur(), Effect::drop_shadow()];
-    assert_eq!(scene::supported(&d, p), Err(scene::Unsupported::Effect));
+    assert_eq!(scene::supported(&d, p), Ok(()), "a shadow under the backdrop is on the page before the read");
     // Glass is a pane over the backdrop, drawn by the GPU's glass shader.
     d.get_mut(id).unwrap().effects = vec![Effect { kind: EffectKind::Glass(Glass::default()), visible: true }];
     assert_eq!(scene::supported(&d, p), Ok(()));
@@ -449,6 +449,22 @@ fn the_gpu_text_matches_the_cpu_render() {
     println!("text parity: worst {worst} at {at:?}, mean {mean:.3}, {over} pixels differ by more than 8");
     assert!(worst <= 160, "a channel differs by {worst} (mean {mean:.3})");
     assert!(mean <= 1.0, "the mean difference is {mean:.3}");
+}
+
+/// Coloured stripes with a rounded pane over them that blurs what it covers, and casts a shadow
+/// that the page holds before the backdrop is read.
+fn backdrop_shadow_doc() -> Document {
+    let mut d = backdrop_doc();
+    let p = d.first_page().unwrap();
+    let pane = d.node(p).and_then(|n| n.children.last().copied()).unwrap();
+    let n = d.get_mut(pane).unwrap();
+    n.fills = vec![Paint::solid(Color { a: 0.85, ..Color::WHITE })];
+    n.effects = vec![Effect::background_blur(), Effect::drop_shadow()];
+    if let Some(Effect { kind: EffectKind::DropShadow(s), .. }) = n.effects.get_mut(1) {
+        s.offset = (10.0, 14.0);
+        s.radius = 18.0;
+    }
+    d
 }
 
 /// Coloured stripes with a rounded pane over them that blurs what it covers.
@@ -918,6 +934,43 @@ fn the_segmented_page_matches_the_cpu_with_one_background_blur() {
     }
     let d = backdrop_doc();
     let (worst, mean, _) = segmented_parity(&d, "one background blur").expect("drawn");
+    assert!(worst <= 128, "a channel differs by {worst} (mean {mean:.3})");
+    assert!(mean <= 2.0, "the mean difference is {mean:.3}");
+}
+
+#[test]
+fn the_segmented_page_matches_the_cpu_with_a_shadow_under_a_background_blur() {
+    if device().is_none() {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    }
+    let d = backdrop_shadow_doc();
+    let (worst, mean, _) = segmented_parity(&d, "shadow under a background blur").expect("drawn");
+    assert!(worst <= 128, "a channel differs by {worst} (mean {mean:.3})");
+    assert!(mean <= 2.0, "the mean difference is {mean:.3}");
+}
+
+#[test]
+fn the_gpu_draws_a_shadow_under_a_background_blur_in_one_scene() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter: skipping");
+        return;
+    };
+    let d = backdrop_shadow_doc();
+    let p = d.first_page().unwrap();
+    let (w, h) = PARITY;
+    let view = View { origin: (0.0, 0.0), scale: 1.0, width: w, height: h };
+    let cpu = render_view(&d, p, &view, &Options::default()).unwrap();
+    let mut canvas = CanvasGpu::new(&device, w, h).unwrap();
+    let built = {
+        let mut layers = crate::canvas::GpuLayers { canvas: &mut canvas, device: &device, queue: &queue };
+        scene::build_with(&d, p, &view, &mut layers)
+    }
+    .expect("the GPU draws a shadow under a background blur");
+    assert!(canvas.render(&device, &queue, &built, scene::background(&d, p)).is_some());
+    let gpu = canvas.read(&device, &queue).unwrap();
+    let (worst, mean, at, over) = diff(&cpu, &gpu);
+    println!("backdrop shadow parity: worst {worst} at {at:?}, mean {mean:.3}, {over} pixels differ by more than 8");
     assert!(worst <= 128, "a channel differs by {worst} (mean {mean:.3})");
     assert!(mean <= 2.0, "the mean difference is {mean:.3}");
 }
